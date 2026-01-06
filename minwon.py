@@ -26,10 +26,11 @@ class MinwonSummary():
         self.month_satis_detail = {}
         self.month_satis_depart_df = None
         self.satis_total_df = None
+        self.month_num_receipt = []
 
     def round_up(self, series, decimals):
         factor = 10 ** decimals
-        return np.ceil(series * factor) / factor                
+        return np.ceil(series * factor) / factor
         
     def create_monthly_ranges(self):
         month_cnt = (self.endDT.year - self.startDT.year) * 12 + (self.endDT.month - self.startDT.month)
@@ -58,13 +59,20 @@ class MinwonSummary():
             end_date = endDT.strftime('%Y-%m-%d')
             self.month_df_dict[idx] = MinwonDataFrame(self.orig_dataframe, date_column="처리일자", start_date=start_date, end_date=end_date)
      
-    def month_receipt(self, df=None):
+    def month_receipt(self, df=None, start_date='', end_date=''):
         if df is None:
             df = self.orig_dataframe.copy()
         df = df.set_index('접수번호')
-        
-        start_date_DT = pd.to_datetime(self.start_date)
-        end_date_DT = pd.to_datetime(self.end_date)
+
+        start_date_DT = None
+        end_date_DT = None
+        if start_date is not None:
+            start_date_DT = pd.to_datetime(start_date)
+            end_date_DT = pd.to_datetime(end_date)
+        else:
+            start_date_DT = pd.to_datetime(self.start_date)
+            end_date_DT = pd.to_datetime(self.end_date)
+
         print(f'start_date : {start_date_DT}')
         print(f'end_date : {end_date_DT}')
 
@@ -72,10 +80,12 @@ class MinwonSummary():
         a = df_b[df_b['처리일자'].isna()]
         b = df_b[df_b['처리일자'] >= end_date_DT]
         not_processed_df = pd.concat([a, b]) # end_date까지 처리되지 않음
-        self.ontime = not_processed_df[end_date_DT < not_processed_df['처리완료예정일']]
+        # self.ontime = not_processed_df[end_date_DT < not_processed_df['처리완료예정일']]
+        self.ontime = not_processed_df[not_processed_df['처리완료예정일'] > end_date_DT]
         _ontime = self.pivot(self.ontime)
 
-        self.overdue = not_processed_df[end_date_DT >= not_processed_df['처리완료예정일']] # TODO: 처리기한 연장 처리, 처리완료예정일 갱신안됨.
+        self.overdue = not_processed_df[not_processed_df['처리완료예정일'] < end_date_DT]
+        # self.overdue = not_processed_df[end_date_DT >= not_processed_df['처리완료예정일']] # TODO: 처리기한 연장 처리, 처리완료예정일 갱신안됨.
         _overdue = self.pivot(self.overdue)
 
         last_month_receipt_df = df[df['접수일시'] < start_date_DT]
@@ -130,7 +140,28 @@ class MinwonSummary():
             satis.append(round_up(total_pt / total_cnt, 3))
             self.month_satis[idx] = tmp
         self.months_minwon['만족도'] = pd.Series(satis, index=self.months_minwon.index)
-        
+
+    def make_month_receipt(self):
+        num_receipt = []
+        processed = []
+        delay = []
+        df = self.orig_dataframe.copy()
+        with pd.ExcelWriter("month_receipt.xlsx") as writer:
+
+            for idx, startDT, endDT, months, months_label in self.months_minwon.itertuples():
+                start_date = startDT.strftime('%Y-%m-%d')
+                end_date = endDT.strftime('%Y-%m-%d')
+                # df = self.month_df_dict[idx]
+                receipt = self.month_receipt(df, start_date, end_date)
+                print(receipt)
+                receipt.to_excel(writer, sheet_name=months_label)
+                num_receipt.append(receipt['합계'].count())
+                processed.append(receipt['소계'].count())
+                delay.append(receipt['지연처리'].count())
+        self.months_minwon['접수'] = pd.Series(num_receipt, index=self.months_minwon.index)
+        self.months_minwon['처리'] = pd.Series(processed, index=self.months_minwon.index)
+        self.months_minwon['지연'] = pd.Series(delay, index=self.months_minwon.index)
+
     def make_month_satis_detail(self):
         self.month_satis_detail = {}
         for idx, start_date, end_date, months, months_label in self.months_minwon.itertuples():
@@ -369,7 +400,10 @@ class MinwonPreprocessor():
             c.append(''.join(tmp.split()))
         self.df.columns = c
         # self.df = self.df.set_index(keys=["접수번호"])
-        self.df = self.df.rename(columns = {"민원처리기한_설정된처리일":"설정된처리일", "민원처리기한_처리완료예정일":"처리완료예정일", "민원처리기한_처리잔여일":"처리잔여일"})
+        self.df = self.df.rename(columns={"민원처리기한_설정된처리일":"설정된처리일", "민원처리기한_처리완료예정일":"처리완료예정일", "민원처리기한_처리잔여일":"처리잔여일"})
+        self.df = self.df.rename(columns={"반복민원_종결처리근거문서":"repetition_doc_id","반복민원_대표·모/자민원":"repetition_type", "반복민원_대표·모민원번호":"repetition_parent_id"})
+        self.df = self.df.rename(columns={"협조유형_주관/협조":"협조유형", "협조유형_주관기관(부서)민원번호":"협조유형_민원번호"})
+        
         self.df['최종만족도'].fillna('평가없음', inplace=True)
 
         self.df['접수일시'] = pd.to_datetime(self.df['접수일시'], errors='coerce')
@@ -388,7 +422,10 @@ class MinwonPreprocessor():
     def process_merged(self):
         self.df = pd.read_excel(self.file, sheet_name = 0, header=[0])
         # self.df = self.df.set_index(keys=["접수번호"])
-        self.df = self.df.rename(columns = {"민원처리기한_설정된처리일":"설정된처리일", "민원처리기한_처리완료예정일":"처리완료예정일", "민원처리기한_처리잔여일":"처리잔여일"})
+        self.df = self.df.rename(columns={"민원처리기한_설정된처리일":"설정된처리일", "민원처리기한_처리완료예정일":"처리완료예정일", "민원처리기한_처리잔여일":"처리잔여일"})
+        self.df = self.df.rename(columns={"반복민원_종결처리근거문서":"repetition_doc_id","반복민원_대표·모/자민원":"repetition_type", "반복민원_대표·모민원번호":"repetition_parent_id"})
+        self.df = self.df.rename(columns={"협조유형_주관/협조":"협조유형", "협조유형_주관기관(부서)민원번호":"협조유형_민원번호"})
+        
         self.df['최종만족도'].fillna('평가없음', inplace=True)
         self.df['민원종류'].fillna('-', inplace=True)
         
@@ -427,19 +464,19 @@ class MinwonPreprocessor():
 
     def process_grping_dept2(self):
         region_dept = ['경기북부사무소','경북북부사무소','전남동부사무소','강원영동사무소','소상공인과','성장지원과','지역정책과','지역혁신과','창업벤처과','경기지방중소벤처기업청','서울지방중소벤처기업청','충북지방중소벤처기업청','울산지방중소벤처기업청','부산지방중소벤처기업청','대구·경북지방중소벤처기업청','경남지방중소벤처기업청','전북지방중소벤처기업청','충남지방중소벤처기업청','광주·전남지방중소벤처기업청','인천지방중소벤처기업청','강원지방중소벤처기업청','대전·세종지방중소벤처기업청', '전북기계공업고등학교', '구미전자공업고등학교', '부산기계공업고등학교']
-        etc1 = ['기획혁신담당관','재정행정담당관','혁신행정담당관','규제개혁법무담당관','정보화담당관','비상재난담당관','기획조정실','홍보담당관','디지털소통팀']
-        etc2 = ['감사담당관','옴부즈만지원단','운영지원과']
+        etc1 = ['기획혁신담당관','재정행정담당관','혁신행정담당관','규제개혁법무담당관','정보화담당관','비상재난담당관','기획조정실','홍보담당관','디지털소통팀','대변인']
+        etc2 = ['감사관','옴부즈만지원단','운영지원과']
 
         region_dept_map = {a:'지방청_국립공고' for a in region_dept}
         etc1_map = {a:'기조실_대변인' for a in etc1}
         etc2_map = {a:'운영지원과_감사실' for a in etc2}
 
+        grp2_map = {}
         grp2_map = grp2_map | region_dept_map
         grp2_map = grp2_map | etc1_map
         grp2_map = grp2_map | etc2_map
 
-        self.df['합게부서'] = self.df['담당부서_2차분류'].map(grp2_map).fillna(self.df['담당부서_2차분류'])
-        
+        self.df['합계부서'] = self.df['담당부서_2차분류'].map(grp2_map).fillna(self.df['담당부서_2차분류'])
         
     def process_grping_dept(self):
         grp_dept = pd.Series(index = self.df.index, name="합계부서")
@@ -568,16 +605,16 @@ if __name__=='__main__':
     # start_date = '2024-05-01'
     # end_date = '2025-05-01'
 
-    start_date = '2023-05-01'
-    end_date = '2024-05-01'
+    start_date = '2025-01-01'
+    end_date = '2026-01-01'
     
     minwon_processed = pd.read_excel("minwon_processed.xlsx", sheet_name = 0)
-    minwon_processed = minwon_processed[minwon_processed['repetition_type'] != '자민원']
-    minwon_processed = minwon_processed[minwon_processed['민원유형'] != '취하민원']
-    minwon_processed = minwon_processed[minwon_processed['민원유형'] != '협조민원']
-    minwon_processed = minwon_processed[minwon_processed['처리유형_2단계'] != '2회 이상 보완요구 거부']
-    minwon_processed = minwon_processed[minwon_processed['처리유형_2단계'] != '3회 반복종결']
-    minwon_processed = minwon_processed[minwon_processed['처리유형_2단계'] != '특정한 요구행위 없이 제출']
+    # minwon_processed = minwon_processed[minwon_processed['repetition_type'] != '자민원']
+    # minwon_processed = minwon_processed[minwon_processed['민원유형'] != '취하민원']
+    # minwon_processed = minwon_processed[minwon_processed['민원유형'] != '협조민원']
+    # minwon_processed = minwon_processed[minwon_processed['처리유형_2단계'] != '2회 이상 보완요구 거부']
+    # minwon_processed = minwon_processed[minwon_processed['처리유형_2단계'] != '3회 반복종결']
+    # minwon_processed = minwon_processed[minwon_processed['처리유형_2단계'] != '특정한 요구행위 없이 제출']
     
     summary = MinwonSummary(minwon_processed, start_date=start_date, end_date=end_date)
     satis_df2 = summary.satisfaction()
